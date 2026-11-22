@@ -75,6 +75,28 @@ function bta_user_by_google_sub($sub) {
 }
 
 /**
+ * Atomically claim $sub for $user_id. The lookup in bta_user_by_google_sub()
+ * above is only a courtesy for a nice error message — the actual guard
+ * against two logins linking the same Google account at once is the
+ * UNIQUE KEY on google_sub (schema.php). Two concurrent claims can both pass
+ * that lookup, but only one write can land; the loser hits a duplicate-key
+ * error here, which is treated the same as "already linked elsewhere."
+ */
+function bta_google_claim_sub($user_id, $sub, $email) {
+    global $wpdb;
+    $suppress = $wpdb->suppress_errors(true);
+    $ok = $wpdb->update(bta_table('users'), array(
+        'google_sub'   => (string) $sub,
+        'google_email' => (string) $email,
+    ), array('id' => (int) $user_id));
+    $wpdb->suppress_errors($suppress);
+    // false means the write errored — a duplicate-key hit from losing the
+    // race is the expected case, but treat any other write error the same
+    // way (fail closed rather than silently report a link that didn't happen).
+    return $ok !== false;
+}
+
+/**
  * Per-IP cooldown for failed Google sign-ins, sharing the same throttle table
  * (and the same 15 minute / 5 attempt shape) that password sign-ins use, but
  * under a username bucket no real login can ever have, so the two never
@@ -113,12 +135,8 @@ function bta_google_login($credential) {
     // never onto an arbitrary login by email alone, and never create one.
     if (!$user) {
         $candidate = bta_get_user_by_email($claim['email']);
-        if ($candidate && $candidate->status === 'active' && $candidate->google_sub === '') {
-            global $wpdb;
-            $wpdb->update(bta_table('users'), array(
-                'google_sub'   => $claim['sub'],
-                'google_email' => $claim['email'],
-            ), array('id' => (int) $candidate->id));
+        if ($candidate && $candidate->status === 'active' && empty($candidate->google_sub)
+            && bta_google_claim_sub((int) $candidate->id, $claim['sub'], $claim['email'])) {
             $user = bta_get_user((int) $candidate->id);
         }
     }
@@ -149,17 +167,21 @@ function bta_google_link_current($user, $credential) {
         return new WP_Error('bta_google_taken', 'That Google account is already linked to a different login.');
     }
 
-    global $wpdb;
-    $wpdb->update(bta_table('users'), array(
-        'google_sub'   => $claim['sub'],
-        'google_email' => $claim['email'],
-    ), array('id' => (int) $user->id));
+    if (!bta_google_claim_sub((int) $user->id, $claim['sub'], $claim['email'])) {
+        return new WP_Error('bta_google_taken', 'That Google account is already linked to a different login.');
+    }
     return true;
 }
 
 /** Unlink never locks anyone out — the password still works. */
 function bta_google_unlink_current($user) {
     global $wpdb;
-    $wpdb->update(bta_table('users'), array('google_sub' => '', 'google_email' => ''), array('id' => (int) $user->id));
+    // Explicit NULL, not '' — the UNIQUE KEY on google_sub allows unlimited
+    // NULLs but only one row of any other value, so '' would collide the
+    // moment a second login ever unlinked.
+    $wpdb->query($wpdb->prepare(
+        "UPDATE " . bta_table('users') . " SET google_sub = NULL, google_email = '' WHERE id = %d",
+        (int) $user->id
+    ));
     return true;
 }

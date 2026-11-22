@@ -283,13 +283,16 @@ function bta_install_schema() {
         $wpdb->query("ALTER TABLE $accounts ADD COLUMN order_prefix VARCHAR(12) NOT NULL DEFAULT '' AFTER slug");
     }
 
-    // v11: Google sign-in link, blank (never NULL, so an unlinked login is a
-    // plain '' and not a schema-level special case anywhere that reads it).
+    // v11: Google sign-in link. google_sub is NULL (never '') for an unlinked
+    // login specifically so a UNIQUE KEY can hold it — MySQL allows unlimited
+    // NULLs under a unique index but only one row of any other given value,
+    // which is what makes "claim this sub" an atomic, DB-enforced operation
+    // instead of a check-then-write race between two logins linking at once.
     $user_cols = $wpdb->get_col("DESC $users", 0);
     if (is_array($user_cols) && !in_array('google_sub', $user_cols, true)) {
-        $wpdb->query("ALTER TABLE $users ADD COLUMN google_sub VARCHAR(255) NOT NULL DEFAULT '' AFTER email");
+        $wpdb->query("ALTER TABLE $users ADD COLUMN google_sub VARCHAR(255) NULL DEFAULT NULL AFTER email");
         $wpdb->query("ALTER TABLE $users ADD COLUMN google_email VARCHAR(190) NOT NULL DEFAULT '' AFTER google_sub");
-        $wpdb->query("ALTER TABLE $users ADD KEY google_sub (google_sub)");
+        $wpdb->query("ALTER TABLE $users ADD UNIQUE KEY google_sub (google_sub)");
     }
 
     update_option('bta_schema_version', BTA_SCHEMA_VERSION);
