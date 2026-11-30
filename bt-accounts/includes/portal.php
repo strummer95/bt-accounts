@@ -41,6 +41,11 @@ function bta_route_portal() {
     // Never let a page cache or CDN hold on to one account's portal.
     nocache_headers();
     header('X-Robots-Tag: noindex, nofollow', true);
+    // The portal has no legitimate reason to be framed by another site, and
+    // without this an attacker page could iframe the login/order forms for a
+    // clickjacking attack.
+    header('X-Frame-Options: SAMEORIGIN', true);
+    header('X-Content-Type-Options: nosniff', true);
     if (function_exists('is_plugin_active') || defined('DONOTCACHEPAGE') === false) {
         define('DONOTCACHEPAGE', true);
     }
