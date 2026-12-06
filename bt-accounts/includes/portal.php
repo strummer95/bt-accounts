@@ -34,6 +34,37 @@ add_action('wp_loaded', function () {
     }
 });
 
+/**
+ * Content-Security-Policy for the portal and the print sheet — the pages this
+ * plugin fully owns (own head/foot, never the active theme). Keeps
+ * 'unsafe-inline' for script-src/style-src: both pages have plenty of inline
+ * <script> and style="" that would take a separate pass to move to nonces.
+ * Everything else is locked down, with an explicit host allowlist for the one
+ * external resource actually loaded today — Google Fonts' stylesheet + font
+ * files. No Google Identity Services script tag exists on main yet (that's
+ * GOOGLE-1, still an open PR) and no Stripe.js — card payment is a server-side
+ * redirect to Stripe's own hosted checkout, never embedded here. If GOOGLE-1
+ * lands, its sign-in button needs 'https://accounts.google.com' added to
+ * script-src, style-src and frame-src (the client library injects a styled
+ * iframe for the button). img-src is 'self' only: every image the portal and
+ * print sheet show (shop/account logos, catalog/art photos) is esc_url_raw()'d
+ * from the same WordPress install's own uploads, or bundled under assets/art/
+ * — nothing is a data: URI or off-site today.
+ */
+function bta_send_csp() {
+    header("Content-Security-Policy: "
+        . "default-src 'self'; "
+        . "script-src 'self' 'unsafe-inline'; "
+        . "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; "
+        . "font-src 'self' https://fonts.gstatic.com; "
+        . "img-src 'self'; "
+        . "connect-src 'self'; "
+        . "object-src 'none'; "
+        . "base-uri 'self'; "
+        . "form-action 'self'; "
+        . "frame-ancestors 'self';", true);
+}
+
 add_action('template_redirect', 'bta_route_portal');
 function bta_route_portal() {
     if (!get_query_var('bta_portal')) return;
@@ -41,6 +72,7 @@ function bta_route_portal() {
     // Never let a page cache or CDN hold on to one account's portal.
     nocache_headers();
     header('X-Robots-Tag: noindex, nofollow', true);
+    bta_send_csp();
     if (function_exists('is_plugin_active') || defined('DONOTCACHEPAGE') === false) {
         define('DONOTCACHEPAGE', true);
     }
