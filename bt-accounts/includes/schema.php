@@ -16,10 +16,15 @@
  * v9: a design can come with its own back print (the tour fronts carry the
  *     Fall 2026 dates); a back that belongs to a front is not offered alone.
  * v10: one-time links on each login (invite / password reset), hash only.
+ * v11: login_attempts gets a `kind` column so the forgot-password rate limit
+ *      can share its race-free insert+count pattern instead of a separate
+ *      non-atomic counter (see bta_forgot_rate_limited()/bta_forgot_record_attempt()).
+ * v12: Google sign-in — a login's linked Google subject and the email it
+ *      verified at, both blank until linked.
  */
 if (!defined('ABSPATH')) exit;
 
-define('BTA_SCHEMA_VERSION', 10);
+define('BTA_SCHEMA_VERSION', 12);
 
 function bta_table($name) {
     global $wpdb;
@@ -92,10 +97,13 @@ function bta_install_schema() {
         id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
         ip VARCHAR(45) NOT NULL DEFAULT '',
         username VARCHAR(190) NOT NULL DEFAULT '',
+        kind VARCHAR(10) NOT NULL DEFAULT 'login',
         attempted_at DATETIME NOT NULL DEFAULT '0000-00-00 00:00:00',
         PRIMARY KEY (id),
         KEY ip_time (ip, attempted_at),
-        KEY user_time (username, attempted_at)
+        KEY user_time (username, attempted_at),
+        KEY kind_ip_time (kind, ip, attempted_at),
+        KEY kind_user_time (kind, username, attempted_at)
     ) $charset;");
 
     /* ── v2: orders ──────────────────────────────────────────────────────── */
@@ -281,6 +289,18 @@ function bta_install_schema() {
         $wpdb->query("ALTER TABLE $accounts ADD COLUMN order_prefix VARCHAR(12) NOT NULL DEFAULT '' AFTER slug");
     }
 
+    // v12: Google sign-in link. google_sub is NULL (never '') for an unlinked
+    // login specifically so a UNIQUE KEY can hold it — MySQL allows unlimited
+    // NULLs under a unique index but only one row of any other given value,
+    // which is what makes "claim this sub" an atomic, DB-enforced operation
+    // instead of a check-then-write race between two logins linking at once.
+    $user_cols = $wpdb->get_col("DESC $users", 0);
+    if (is_array($user_cols) && !in_array('google_sub', $user_cols, true)) {
+        $wpdb->query("ALTER TABLE $users ADD COLUMN google_sub VARCHAR(255) NULL DEFAULT NULL AFTER email");
+        $wpdb->query("ALTER TABLE $users ADD COLUMN google_email VARCHAR(190) NOT NULL DEFAULT '' AFTER google_sub");
+        $wpdb->query("ALTER TABLE $users ADD UNIQUE KEY google_sub (google_sub)");
+    }
+
     update_option('bta_schema_version', BTA_SCHEMA_VERSION);
 
     bta_seed_leonid();
@@ -454,7 +474,8 @@ function bta_seed_bottle_cap() {
 /**
  * Leonid & Friends: the first merch-store account, with Kim's login.
  * Runs once. If Dillon later deletes or renames either, it does not come back.
- * Only a bcrypt hash of the starting password is kept here, never the password.
+ * No password or hash is kept here (this repo is public). On a fresh install
+ * the shop sets Kim's password or sends her a reset link from the account page.
  */
 function bta_seed_leonid() {
     global $wpdb;
@@ -484,7 +505,7 @@ function bta_seed_leonid() {
         $wpdb->insert($users, array(
             'account_id'       => $acct_id,
             'username'         => 'kim',
-            'pass_hash'        => '$2y$10$9S8NBAuBaQ7UEFnlZc4wTeqEgGwqRyMzHFX26oecaJl8.Rc66Ne0a',
+            'pass_hash'        => '',   // no password in a public repo: the shop sets one or sends a reset link
             'display_name'     => 'Kim',
             'email'            => '',
             'is_account_admin' => 1,
