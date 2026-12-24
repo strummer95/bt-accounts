@@ -35,33 +35,30 @@ add_action('wp_loaded', function () {
 });
 
 /**
- * Content-Security-Policy for the portal and the print sheet — the pages this
- * plugin fully owns (own head/foot, never the active theme). Keeps
- * 'unsafe-inline' for script-src/style-src: both pages have plenty of inline
- * <script> and style="" that would take a separate pass to move to nonces.
- * Everything else is locked down, with an explicit host allowlist for the one
- * external resource actually loaded today — Google Fonts' stylesheet + font
- * files. No Google Identity Services script tag exists on main yet (that's
- * GOOGLE-1, still an open PR) and no Stripe.js — card payment is a server-side
- * redirect to Stripe's own hosted checkout, never embedded here. If GOOGLE-1
- * lands, its sign-in button needs 'https://accounts.google.com' added to
- * script-src, style-src and frame-src (the client library injects a styled
- * iframe for the button). img-src is 'self' only: every image the portal and
- * print sheet show (shop/account logos, catalog/art photos) is esc_url_raw()'d
- * from the same WordPress install's own uploads, or bundled under assets/art/
- * — nothing is a data: URI or off-site today.
+ * Content-Security-Policy for the portal and the print sheet, the pages this
+ * plugin fully owns (own head/foot, never the active theme). 'unsafe-inline'
+ * stays because both have inline <script> and style="".
+ *
+ * Outside hosts, each one needed:
+ *  - Google Fonts: the stylesheet and font files.
+ *  - accounts.google.com/gsi/: the Google sign-in button (script, style, iframe).
+ *  - *.stripe.com in form-action: the Pay button is a form post that redirects
+ *    to Stripe Checkout, and browsers apply form-action to that redirect.
+ *  - https: images: catalog photos come from supplier sites (S&S, SanMar), and
+ *    product pictures and logos can be any address the shop types in.
  */
 function bta_send_csp() {
     header("Content-Security-Policy: "
         . "default-src 'self'; "
-        . "script-src 'self' 'unsafe-inline'; "
-        . "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; "
+        . "script-src 'self' 'unsafe-inline' https://accounts.google.com/gsi/client; "
+        . "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com https://accounts.google.com/gsi/style; "
         . "font-src 'self' https://fonts.gstatic.com; "
-        . "img-src 'self'; "
-        . "connect-src 'self'; "
+        . "img-src 'self' https: data:; "
+        . "connect-src 'self' https://accounts.google.com/gsi/; "
+        . "frame-src 'self' https://accounts.google.com/gsi/; "
         . "object-src 'none'; "
         . "base-uri 'self'; "
-        . "form-action 'self'; "
+        . "form-action 'self' https://*.stripe.com; "
         . "frame-ancestors 'self';", true);
 }
 
