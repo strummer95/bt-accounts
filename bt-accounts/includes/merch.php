@@ -805,13 +805,21 @@ function bta_stripe_call($method, $path, $body = array()) {
     $data = json_decode(wp_remote_retrieve_body($res), true);
     if (!is_array($data)) return new WP_Error('bta_stripe', 'Stripe sent back something unreadable.');
     if (!empty($data['error'])) {
-        return new WP_Error('bta_stripe', isset($data['error']['message']) ? $data['error']['message'] : 'Stripe refused the request.');
+        return new WP_Error('bta_stripe', isset($data['error']['message']) ? $data['error']['message'] : 'Stripe refused the request.',
+            array('code' => isset($data['error']['code']) ? $data['error']['code'] : ''));
     }
     return $data;
 }
 
 /** Start a Checkout session for an order's balance. Returns the Stripe URL. */
 function bta_stripe_checkout($order, $account) {
+    // An earlier payment page may have been paid without the payer coming back,
+    // or still be open in another tab. Settle those before asking for money again.
+    $found = bta_stripe_settle($order, true);
+    if (is_wp_error($found)) return $found;
+    if ($found > 0) return new WP_Error('bta_already_paid', 'Your earlier payment of ' . bta_money($found) . ' has now been recorded. Check the balance before paying again.');
+    $order = bta_get_order($order->id);
+
     $due = bta_order_balance($order);
     if ($due <= 0) return new WP_Error('bta_nothing_due', 'Nothing is owing on this order.');
 
@@ -830,6 +838,7 @@ function bta_stripe_checkout($order, $account) {
         'line_items[0][price_data][product_data][name]' => 'Boomer T\'s order ' . $order->order_number,
     ));
     if (is_wp_error($s)) return $s;
+    if (isset($s['id'])) bta_stripe_remember($order->id, $s['id']);
     return isset($s['url']) ? $s['url'] : new WP_Error('bta_stripe', 'Stripe did not return a payment page.');
 }
 
@@ -848,8 +857,99 @@ function bta_stripe_confirm($order, $session_id) {
     $pi     = isset($s['payment_intent']) && is_string($s['payment_intent']) ? $s['payment_intent'] : '';
     $r = bta_record_payment($order->id, $amount, 'Card (Stripe)', $pi, '', 'Stripe', $session_id);
     if (is_wp_error($r)) return $r->get_error_message();
+    if (bta_stripe_recorded($session_id)) bta_stripe_forget($order->id, $session_id);
     return 'Thank you. Your payment of ' . bta_money($amount) . ' went through.';
 }
+
+/* Checkout sessions not yet accounted for, one option per order. The return
+   page is not the only way we learn of a payment: the tab may be closed first. */
+
+function bta_stripe_pending($order_id) {
+    return (array) get_option('bta_cs_' . (int) $order_id, array());
+}
+
+function bta_stripe_remember($order_id, $session_id) {
+    $ids = bta_stripe_pending($order_id);
+    $ids[] = (string) $session_id;
+    update_option('bta_cs_' . (int) $order_id, array_values(array_unique($ids)), false);
+}
+
+function bta_stripe_forget($order_id, $session_id) {
+    $ids = array_values(array_diff(bta_stripe_pending($order_id), array($session_id)));
+    if ($ids) update_option('bta_cs_' . (int) $order_id, $ids, false);
+    else delete_option('bta_cs_' . (int) $order_id);
+}
+
+function bta_stripe_recorded($session_id) {
+    global $wpdb;
+    return (bool) $wpdb->get_var($wpdb->prepare("SELECT id FROM " . bta_table('payments') . " WHERE stripe_session = %s", $session_id));
+}
+
+/**
+ * Ask Stripe about an order's pending sessions and record any that were paid.
+ * With $close, also shut unpaid pages so a new one can't be paid twice over,
+ * and fail if that can't be made certain.
+ * Returns the amount newly recorded, or WP_Error.
+ */
+function bta_stripe_settle($order, $close = false) {
+    if (!bta_stripe_on()) return 0;
+    $found = 0.0;
+    foreach (bta_stripe_pending($order->id) as $id) {
+        $s = bta_stripe_call('GET', 'checkout/sessions/' . rawurlencode($id));
+        if (is_wp_error($s)) {
+            $d = $s->get_error_data();
+            // Made under a different key (test, then live): it can never be looked up.
+            if (isset($d['code']) && $d['code'] === 'resource_missing') { bta_stripe_forget($order->id, $id); continue; }
+            if ($close) return $s;
+            continue;
+        }
+        $status = isset($s['status']) ? $s['status'] : '';
+        if (isset($s['payment_status']) && $s['payment_status'] === 'paid') {
+            $amount = isset($s['amount_total']) ? ((int) $s['amount_total']) / 100 : 0;
+            $pi     = isset($s['payment_intent']) && is_string($s['payment_intent']) ? $s['payment_intent'] : '';
+            $r = bta_record_payment($order->id, $amount, 'Card (Stripe)', $pi, '', 'Stripe', $id);
+            if (is_wp_error($r) || !bta_stripe_recorded($id)) {
+                if ($close) return new WP_Error('bta_stripe', 'An earlier payment could not be recorded. Please contact the shop before paying again.');
+                continue;
+            }
+            if ($r > 0) $found += $amount;
+            bta_stripe_forget($order->id, $id);
+        } elseif ($status === 'expired') {
+            bta_stripe_forget($order->id, $id);
+        } elseif ($status === 'open') {
+            if (!$close) continue;
+            $x = bta_stripe_call('POST', 'checkout/sessions/' . rawurlencode($id) . '/expire');
+            if (is_wp_error($x)) return $x;
+            bta_stripe_forget($order->id, $id);
+        } else {
+            // Finished but not paid: a slow method still clearing, or one that failed.
+            $p = empty($s['payment_intent']) ? null : bta_stripe_call('GET', 'payment_intents/' . rawurlencode($s['payment_intent']));
+            if (is_array($p) && isset($p['status']) && in_array($p['status'], array('requires_payment_method', 'canceled'), true)) {
+                bta_stripe_forget($order->id, $id);
+            } elseif ($close) {
+                return new WP_Error('bta_stripe', 'A payment for this order is still processing. Please check back later.');
+            }
+        }
+    }
+    return $found;
+}
+
+/** Hourly: catch payments whose payer never came back to the portal. */
+add_action('bta_stripe_sweep', 'bta_stripe_sweep');
+function bta_stripe_sweep() {
+    global $wpdb;
+    $names = $wpdb->get_col($wpdb->prepare("SELECT option_name FROM {$wpdb->options} WHERE option_name LIKE %s", $wpdb->esc_like('bta_cs_') . '%'));
+    foreach ($names as $name) {
+        $order = bta_get_order((int) substr($name, strlen('bta_cs_')));
+        if ($order) bta_stripe_settle($order);
+    }
+}
+
+add_action('init', function () {
+    if (!wp_next_scheduled('bta_stripe_sweep')) {
+        wp_schedule_event(time() + HOUR_IN_SECONDS, 'hourly', 'bta_stripe_sweep');
+    }
+});
 
 /** Let the shop know when money comes in through the portal. */
 add_action('bta_payment_recorded', 'bta_notify_payment', 10, 3);

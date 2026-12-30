@@ -504,6 +504,11 @@ function bta_merch_order_detail($user, $account, $order_id) {
         if ($m !== '') echo '<div class="bta-notice">' . esc_html($m) . '</div>';
         $order = bta_get_order($order->id);
     }
+    $late = bta_stripe_settle($order);
+    if (!is_wp_error($late) && $late > 0) {
+        echo '<div class="bta-notice">' . esc_html('Your card payment of ' . bta_money($late) . ' has been recorded.') . '</div>';
+        $order = bta_get_order($order->id);
+    }
     if (!empty($_GET['payerr'])) echo '<div class="bta-alert">Card payment could not start: ' . esc_html(wp_unslash($_GET['payerr'])) . '</div>';
     if (!empty($_GET['paycancel'])) echo '<div class="bta-alert">Payment cancelled. Nothing was charged.</div>';
     if (!empty($_GET['new'])) echo '<div class="bta-notice">Order submitted. We will be in touch if anything needs checking.</div>';
