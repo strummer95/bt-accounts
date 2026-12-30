@@ -562,6 +562,17 @@ function bta_handle_art_upload($file, $account_id) {
     $mimes = array();
     foreach ($allowed as $e => $m) $mimes[$e] = $m;
 
+    // Keep the original name only for display (below). The name handed to
+    // wp_handle_upload() is replaced with a random one: art files are served
+    // from a public, predictable uploads URL with no per-request ownership
+    // check, and WordPress's own uniquifier keeps the customer-supplied base
+    // name (only appending "-1", "-2", ... on collision), so a stored name
+    // derived from the original is guessable. A random name is the cheapest
+    // way to stop a URL for one customer's artwork from being guessed by
+    // another.
+    $display_name = sanitize_file_name($file['name']);
+    $file['name'] = bin2hex(random_bytes(16)) . '.' . $ext;
+
     add_filter('upload_dir', 'bta_art_upload_dir');
     $res = wp_handle_upload($file, array(
         'test_form' => false,
@@ -576,7 +587,7 @@ function bta_handle_art_upload($file, $account_id) {
     return array(
         'url'  => $res['url'],
         'file' => $res['file'],
-        'name' => sanitize_file_name($file['name']),
+        'name' => $display_name,
     );
 }
 
